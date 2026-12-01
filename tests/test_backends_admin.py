@@ -985,3 +985,21 @@ def test_speak_stream_returns_sentences_in_order(monkeypatch):
     lines = [_json.loads(x) for x in r.text.strip().splitlines()]
     assert [l["i"] for l in lines] == [0, 1] and all(l["n"] == 2 for l in lines)
     assert calls == ["今日はいい天気ですね。", "散歩に行きましょう。"]
+
+
+@pytest.mark.asyncio
+async def test_standby_endpoint(client):
+    await client.post("/backends", json={"url": B}, headers=H)
+    assert (await client.put("/backends/standby", json={"url": B, "standby": True})).status_code == 401
+    r = await client.put("/backends/standby", json={"url": B, "standby": True}, headers=H)
+    assert r.status_code == 200
+    assert {b["url"]: b["standby"] for b in r.json()["backends"]} == {A: False, B: True}
+    assert {client.pool.next().url for _ in range(6)} == {A}          # 通常台が使える間は待機台を使わない
+    assert json.loads(client.store.read_text())["standby"] == [B]
+    pub = (await client.get("/backends/status")).json()["backends"]
+    assert [b["standby"] for b in pub] == [False, True]
+    # 全台を待機にはできない／未登録は404
+    assert (await client.put("/backends/standby", json={"url": A, "standby": True}, headers=H)).status_code == 409
+    assert (await client.put("/backends/standby", json={"url": "http://192.168.0.77:10101", "standby": True}, headers=H)).status_code == 404
+    r = await client.put("/backends/standby", json={"url": B, "standby": False}, headers=H)
+    assert {client.pool.next().url for _ in range(6)} == {A, B}

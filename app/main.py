@@ -1750,6 +1750,29 @@ async def set_backend_enabled(req: EnabledRequest) -> dict:
     return {**await _backends_response(), "added": added}
 
 
+class StandbyRequest(BaseModel):
+    url: str
+    standby: bool = Field(..., description="true で待機台にする、false で通常台に戻す")
+
+
+@app.put(
+    "/backends/standby",
+    summary="台を待機台にする/戻す",
+    description="待機台は、通常台がすべて使えない（無効・不調で退避中）ときだけ振り分けに使います。GPU機を通常台、CPU機を待機台にすると「GPU優先、落ちたらCPU」になります。通常台が復帰すれば自動で通常台に戻ります。ほかに有効な通常台が無いときは待機台にできません。",
+    tags=["バックエンド管理"],
+    dependencies=[Depends(require_admin)],
+)
+async def set_backend_standby(req: StandbyRequest) -> dict:
+    _reject_if_cloud("待機台の設定")
+    try:
+        pool.set_standby(req.url, req.standby)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="その台は登録されていません")
+    except InvalidBackendURL as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return await _backends_response()
+
+
 @app.post(
     "/backends/rebalance",
     summary="ロード済みモデルを台の間で均す",

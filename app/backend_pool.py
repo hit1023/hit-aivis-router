@@ -560,6 +560,9 @@ class BackendPool:
                 b.enabled = b.url.rstrip("/") not in disabled
             for b in self._backends:
                 b.manager.idle_timeout = idle_timeout
+        # 待機台（正規化した URL）。通常は使わず、通常台がすべて使えないときだけ代わりに受ける
+        self._standby: set[str] = ({u.rstrip("/") for u in self._load_saved_standby()}
+                                   if not self.is_cloud else set())
         self._cycle = itertools.cycle(self._backends)
         self._idle_timeout = idle_timeout
         # モデル同期中（まだ振り分けに入れていない）の台。url -> 状態
@@ -599,10 +602,43 @@ class BackendPool:
         except (OSError, ValueError, AttributeError):
             return []
 
+    def _load_saved_standby(self) -> list[str]:
+        try:
+            d = json.loads(self._store_path.read_text(encoding="utf-8")).get("standby", [])
+            return [u for u in d if isinstance(u, str) and u]
+        except (OSError, ValueError, AttributeError):
+            return []
+
+    def is_standby(self, b: AnyBackend) -> bool:
+        return getattr(b, "url", "").rstrip("/") in self._standby
+
+    def set_standby(self, url: str, standby: bool) -> None:
+        """台を待機台にする/戻す。待機台は、通常台がすべて使えない（無効・不調で退避中）ときだけ使う。
+
+        待機台にできるのは、ほかに有効な通常台が1台以上あるときだけ（全台が待機だと通常台が無くなる）。
+        """
+        if self.is_cloud:
+            raise NotImplementedError("Aivis Cloud では待機台は使えません")
+        key = url.rstrip("/")
+        target = next((b for b in self._backends if b.url.rstrip("/") == key), None)
+        if target is None:
+            raise KeyError(url)
+        if standby:
+            if not any(b is not target and b.enabled and not self.is_standby(b) for b in self._backends):
+                raise InvalidBackendURL("ほかに有効な通常台が無いので、待機台にできません")
+            self._standby.add(key)
+        else:
+            self._standby.discard(key)
+        self._save_urls()
+        logger.info("バックエンドを%s: %s", "待機台に設定" if standby else "通常台に戻す", target.url)
+
     def _save_urls(self) -> None:
         self._store_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._store_path.with_suffix(".tmp")
         data = {"urls": [b.url for b in self._backends]}
+        standby = [b.url for b in self._backends if self.is_standby(b)]
+        if standby:
+            data["standby"] = standby
         if getattr(self, "_master_url", None):
             data["master"] = self._master_url
         disabled = [b.url for b in self._backends if not b.enabled]
@@ -708,6 +744,7 @@ class BackendPool:
                 b.cooldown_until = 0.0
             pr["state"] = "active" if b.enabled else "disabled"
             pr["enabled"] = b.enabled
+            pr["standby"] = self.is_standby(b)
             pr["master"] = b is self.master
             pr.update(self._usage(b))
             out.append(pr)
@@ -737,6 +774,7 @@ class BackendPool:
                 "index": i,
                 "state": "active" if b.enabled else "disabled",
                 "enabled": b.enabled,
+                "standby": self.is_standby(b),
                 "master": b is self.master,
                 "ok": pr["ok"],
                 "latency_ms": pr.get("latency_ms"),
@@ -930,6 +968,7 @@ class BackendPool:
         if target is self.master:
             raise InvalidBackendURL("マスターの台は削除できません。先に別の台をマスターにしてください")
         self._backends = [b for b in self._backends if b is not target]
+        self._standby.discard(key)
         self._rebuild_cycle()
         self._save_urls()
         await target.close()
@@ -940,14 +979,27 @@ class BackendPool:
         if len(self._backends) <= 1:
             return next(self._cycle)
         first = None
+        primary_ok = self._primary_available()
         for _ in range(len(self._backends)):
             b = next(self._cycle)
             if not getattr(b, "enabled", True):
                 continue
+            if primary_ok and self.is_standby(b):
+                continue   # 通常台が使える間は待機台を使わない
             if not getattr(b, "in_cooldown", lambda: False)():
                 return b
             first = first or b
         return first or self.master
+
+    def _primary_available(self) -> bool:
+        """使える（有効で、不調で退避中でない）通常台が1台でもあるか。"""
+        return any(self._usable(b) and not self.is_standby(b) for b in self._backends)
+
+    def _candidates(self) -> list[AnyBackend]:
+        """今の振り分け対象。使える通常台があればそれだけ、無ければ使える待機台。"""
+        usable = [b for b in self._backends if self._usable(b)]
+        primary = [b for b in usable if not self.is_standby(b)]
+        return primary or usable
 
     @staticmethod
     def _has_loaded(b: AnyBackend, speaker_id: Optional[int]) -> bool:
@@ -979,7 +1031,7 @@ class BackendPool:
         """
         if speaker_id is None:
             return None
-        usable = [b for b in self._backends if self._usable(b)]
+        usable = self._candidates()
         if len(usable) < 1:
             return None
         for b in usable:
@@ -1003,7 +1055,7 @@ class BackendPool:
             entry = self._sticky.get(session)
             if entry:
                 b, last = entry
-                if self._usable(b) and time.monotonic() - last <= ttl:
+                if b in self._candidates() and time.monotonic() - last <= ttl:
                     return b
                 self._sticky.pop(session, None)
         return self.next()
@@ -1022,7 +1074,8 @@ class BackendPool:
         """失敗した台以外から、やり直し先を1台選ぶ。元気な台を優先し、いなければ None。"""
         others = [b for b in self._backends if b is not failed and getattr(b, "enabled", True)]
         healthy = [b for b in others if not getattr(b, "in_cooldown", lambda: False)()]
-        pool = healthy or []
+        # 通常台を先に、いなければ待機台（g-1が落ちたらCPU、のような使い方）
+        pool = [b for b in healthy if not self.is_standby(b)] or healthy
         return pool[0] if pool else None
 
     def resolve_speaker_name(self, speaker_id: int) -> Optional[str]:
