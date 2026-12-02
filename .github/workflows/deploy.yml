@@ -6,15 +6,15 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: deploy-h-2
+  group: deploy-h-1-aivis
   cancel-in-progress: false
 
 jobs:
   deploy:
-    runs-on: [self-hosted, h-2]
+    runs-on: [self-hosted, h-1-aivis]
     defaults:
       run:
-        working-directory: /home/hit/docker/hit-aivis-router
+        working-directory: /home/hit/docker/aivis-gpu/router
     steps:
       - name: Pull latest code
         run: git pull --ff-only
@@ -25,7 +25,7 @@ jobs:
       - name: Health check
         run: |
           for i in $(seq 1 30); do
-            if curl -fsS http://localhost:8000/health >/dev/null; then
+            if curl -fsS http://localhost:8100/health >/dev/null; then
               echo "healthy"; exit 0
             fi
             sleep 2
