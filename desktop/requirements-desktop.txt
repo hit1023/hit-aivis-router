@@ -1,4 +1,4 @@
-# デスクトップ版（PyInstaller）用。Zenoh は使わないので入れない（サイズ削減）
+# デスクトップ版（PyInstaller）用。Zenoh・RabbitMQ(aio-pika) は使わないので入れない（サイズ削減）
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
 httpx==0.27.2

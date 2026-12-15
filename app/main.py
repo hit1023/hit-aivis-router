@@ -32,6 +32,7 @@ from .backend_pool import (
 )
 from .events import bus
 from .install_jobs import InstallJobStore
+from .install_queue import InstallQueue
 from .splitter import split_sentences
 from .config import settings
 from .speaker_preset import SpeakerPresetManager
@@ -133,8 +134,10 @@ async def lifespan(app: FastAPI):
         await pool.initialize()
     except Exception as exc:
         logger.warning("Backend initialization failed (will retry on first request): %s", exc)
-    bus.set_state_provider(lambda: dict(_install_job) or {"state": "idle"})
+    bus.set_state_provider(_install_snapshot)
     await bus.start(settings.zenoh_endpoint)
+    if not pool.is_cloud:
+        await _queue().start(settings.rabbitmq_url, settings.rabbitmq_queue)
     await _resume_install_jobs()
     cleanup_task = asyncio.create_task(pool.start_cleanup_loop())
     async def _warm():
@@ -149,6 +152,8 @@ async def lifespan(app: FastAPI):
     cleanup_task.cancel()
     if warmup_task:
         warmup_task.cancel()
+    if _install_queue is not None:
+        await _install_queue.close()
     await bus.close()
     await pool.close()
 
@@ -478,9 +483,12 @@ async def list_models():
         raise HTTPException(status_code=502, detail="モデル情報の取得に失敗しました")
 
 
-_install_job: dict = {}
-_install_tasks: set = set()
+_install_job: dict = {}          # いま処理中（なければ直近）のジョブ。画面・状態 API に出すもの
 _install_store: Optional[InstallJobStore] = None
+_install_queue: Optional[InstallQueue] = None
+_install_running: set = set()   # 処理中のジョブ ID（同じジョブの合図が2回届いても二重に動かさない）
+_install_lock: Optional[asyncio.Lock] = None
+_install_lock_loop: Optional[asyncio.AbstractEventLoop] = None
 
 _NODE_STATUS = {"started": "running", "retry": "retrying", "done": "done", "failed": "failed"}
 
@@ -492,6 +500,23 @@ def _store() -> InstallJobStore:
     return _install_store
 
 
+def _queue() -> InstallQueue:
+    """順番待ちの窓口。起動時（lifespan）に RabbitMQ へ繋ぐ。テストなど起動処理が無いときはプロセス内キュー。"""
+    global _install_queue
+    if _install_queue is None:
+        _install_queue = InstallQueue(_process_install_job)
+    return _install_queue
+
+
+def _lock() -> asyncio.Lock:
+    """インストールは1本ずつ（RabbitMQ とプロセス内キューの両方から届いても重ならない）。"""
+    global _install_lock, _install_lock_loop
+    loop = asyncio.get_running_loop()
+    if _install_lock is None or _install_lock_loop is not loop:
+        _install_lock, _install_lock_loop = asyncio.Lock(), loop
+    return _install_lock
+
+
 def _persist_job() -> None:
     """ジョブの状態をディスクへ。失敗しても、インストール自体は止めない。"""
     try:
@@ -500,10 +525,24 @@ def _persist_job() -> None:
         logger.warning("インストール状態の保存に失敗: %s", exc)
 
 
-def _start_install_task(job_id: str, filename: str, data: bytes, urls: Optional[list] = None) -> None:
-    task = asyncio.create_task(_run_install(job_id, filename, data, urls))
-    _install_tasks.add(task)
-    task.add_done_callback(_install_tasks.discard)
+def _queue_view() -> list[dict]:
+    try:
+        return [
+            {"job_id": j["job_id"], "filename": j.get("filename"), "created": j.get("created"), "position": i + 1}
+            for i, j in enumerate(_store().queued())
+        ]
+    except OSError:
+        return []
+
+
+def _install_snapshot() -> dict:
+    snap = dict(_install_job) or {"state": "idle"}
+    snap["queue"] = _queue_view()
+    return snap
+
+
+def _is_busy() -> bool:
+    return _install_job.get("state") == "running" or bool(_install_running) or bool(_queue_view())
 
 
 @app.post(
@@ -513,8 +552,11 @@ def _start_install_task(job_id: str, filename: str, data: bytes, urls: Optional[
 `.aivmx` 形式のモデルファイルをアップロードして全バックエンドサーバーにインストールします。
 
 - 複数バックエンドが設定されている場合は全台へ並列にインストールします
-- 応答は即座に `202` で返り、インストールは裏で進みます。結果は `GET /models/install/status` で確認します
-- 受け取ったファイルと各台の状態はディスクに保存します。ルーターが再起動しても、起動時に残りの台へ続きから再開します
+- 応答は即座に `202` で返り、インストールは裏で進みます。結果は `GET /models/install/jobs/{job_id}` で確認します
+- 別のインストールの途中でも受け付けます。順番待ち（`state: queued`）になり、前のものが終わり次第1本ずつ進みます
+  （順番待ちは `INSTALL_QUEUE_MAX` 本まで。超えたら `429`）
+- 順番待ちには RabbitMQ を使います（`RABBITMQ_URL`。無ければルーター内のキュー）
+- 受け取ったファイルと各台の状態はディスクに保存します。ルーターが再起動しても、起動時に続きから再開します
 - 台への送信が一時的に失敗したとき（接続できない・タイムアウト・5xx）は、自動で数回やり直します
 - インストール完了後、スピーカーマッピングを自動で更新します
 - ファイルサイズによっては完了まで数分かかる場合があります
@@ -526,26 +568,109 @@ async def install_model(file: UploadFile = File(...)):
     filename = file.filename or "model.aivmx"
     if not filename.split("?")[0].endswith(".aivmx"):
         raise HTTPException(status_code=400, detail="ファイルは .aivmx 形式を指定してください")
-    if _install_job.get("state") == "running":
-        raise HTTPException(status_code=409, detail="別のインストールが実行中です。完了までお待ちください")
+    waiting = _queue_view()
+    if len(waiting) >= max(1, settings.install_queue_max):
+        raise HTTPException(
+            status_code=429,
+            detail=f"順番待ちがいっぱいです（{len(waiting)} 本）。前のインストールが終わってから送ってください",
+        )
+    busy = _is_busy()
     data = await file.read()
     job_id = uuid.uuid4().hex[:8]
-    _install_job.clear()
-    _install_job.update({
-        "job_id": job_id, "state": "running", "filename": filename, "results": [],
-        "message": "インストール中...", "created": time.time(),
-        "nodes": {u: {"status": "pending", "attempts": 0, "error": None} for u in pool.install_urls()},
-    })
+    job = {
+        "job_id": job_id, "state": "queued", "filename": filename, "results": [],
+        "message": "順番待ちです", "created": time.time(), "nodes": {},
+    }
     try:
-        _store().create(_install_job, data)
+        _store().create(job, data)
     except OSError as exc:
-        logger.warning("モデルファイルの保存に失敗（再起動後の再開はできません）: %s", exc)
-    bus.publish(f"aivis/install/{job_id}/start", {"type": "start", "job_id": job_id, "filename": filename})
-    _start_install_task(job_id, filename, data)
+        # 保存できないと順番待ちも再開もできない（キューに積むのはジョブ ID だけなので）
+        logger.error("モデルファイルの保存に失敗: %s", exc)
+        raise HTTPException(status_code=507, detail="サーバーにファイルを保存できませんでした（空き容量を確認してください）")
+    position = len(waiting) + 1
+    if busy:
+        bus.publish(f"aivis/install/{job_id}/queued", {
+            "type": "queued", "job_id": job_id, "filename": filename, "position": position,
+        })
+    else:
+        # すぐ始まるので、画面にはその場で「実行中」を見せる（実際の開始・start イベントは取り出し側）
+        _install_job.clear()
+        _install_job.update({**job, "state": "running", "message": "インストール中..."})
+    await _queue().put(job_id)
     return JSONResponse(
         status_code=202,
-        content={"job_id": job_id, "filename": filename, "state": "running", "message": "受け付けました。インストールは裏で進みます"},
+        content={
+            "job_id": job_id, "filename": filename,
+            "state": "queued" if busy else "running",
+            "position": position if busy else 0,
+            "queue": _queue().kind,
+            "message": f"受け付けました。順番待ち {position} 番目です" if busy else "受け付けました。インストールは裏で進みます",
+        },
     )
+
+
+async def _process_install_job(job_id: str) -> None:
+    """キューから取り出したジョブを処理する（1本ずつ）。
+
+    ジョブの状態はディスクが正。終わったジョブ・処理中のジョブの合図は読み飛ばす（二重配達対策）。
+    - queued  … 新しく始める（retry 指定なら失敗した台だけ）
+    - running … 途中で止まったもの（再起動・再接続）。済んでいない台だけ続きから
+    """
+    if job_id in _install_running:
+        return
+    async with _lock():
+        store = _store()
+        job = store.load(job_id)
+        if job is None or job.get("state") not in ("queued", "running"):
+            return
+        _install_running.add(job_id)
+        try:
+            await _run_job(store, job)
+        finally:
+            _install_running.discard(job_id)
+
+
+async def _run_job(store: InstallJobStore, job: dict) -> None:
+    job_id, filename = job["job_id"], job.get("filename", "model.aivmx")
+    resuming = job.get("state") == "running"
+    retry = bool(job.get("retry"))
+    _install_job.clear()
+    _install_job.update(job)
+    data = store.read_data(job_id)
+    if data is None:
+        _install_job.update({
+            "state": "failed", "retry": False,
+            "message": "インストールが中断し、ファイルも残っていませんでした。もう一度アップロードしてください",
+        })
+        _persist_job()
+        bus.publish(f"aivis/install/{job_id}/finish", {
+            "type": "finish", "job_id": job_id, "state": "failed", "message": _install_job["message"],
+        })
+        return
+    nodes = _install_job.setdefault("nodes", {})
+    if resuming or retry:
+        urls = [u for u, n in nodes.items()
+                if n.get("status") != "done" and not (retry and n.get("optional"))]
+    else:
+        # 新しいジョブは、始める時点の台の一覧へ送る（順番待ちの間に台が増減しても追従する）
+        nodes.clear()
+        nodes.update({u: {"status": "pending", "attempts": 0, "error": None} for u in pool.install_urls()})
+        urls = None
+    _install_job.update({"state": "running", "retry": False, "results": []})
+    if resuming:
+        logger.info("インストール %s を再開します（残り %d 台）", job_id, len(urls))
+        _install_job["message"] = f"再起動のあと、残り {len(urls)} 台のインストールを再開しました"
+        _persist_job()
+        bus.publish(f"aivis/install/{job_id}/resume", {
+            "type": "resume", "job_id": job_id, "filename": filename, "pending": urls,
+        })
+    else:
+        _install_job["message"] = (f"失敗した {len(urls)} 台をやり直しています..." if retry else "インストール中...")
+        _persist_job()
+        bus.publish(f"aivis/install/{job_id}/start", {
+            "type": "start", "job_id": job_id, "filename": filename, **({"retry": True} if retry else {}),
+        })
+    await _run_install(job_id, filename, data, urls)
 
 
 async def _run_install(job_id: str, filename: str, data: bytes, urls: Optional[list] = None) -> None:
@@ -600,73 +725,102 @@ async def _run_install(job_id: str, filename: str, data: bytes, urls: Optional[l
 
 
 async def _resume_install_jobs() -> None:
-    """再起動で途中になったインストールを、残りの台へ続きから再開する。"""
+    """起動時: 途中で止まったジョブと順番待ちのジョブを、キューに積み直す。
+
+    RabbitMQ に同じ合図が残っていても、取り出し側が二重には動かさない。
+    """
     if pool.is_cloud:
         return
     try:
         store = _store()
         store.prune()
         jobs = store.load_all()
+        pending = store.unfinished()
     except OSError as exc:
         logger.warning("インストール状態の読み込みに失敗: %s", exc)
         return
     if not jobs:
         return
-    job = jobs[0]  # 新しい順。ジョブは常に1つだけ残す想定
-    _install_job.clear()
-    _install_job.update(job)
-    if job.get("state") != "running":
-        return  # 前回で終わっているジョブ（失敗の再試行待ちなど）は、状態だけ復元する
-    job_id, filename = job["job_id"], job.get("filename", "model.aivmx")
-    data = store.read_data(job_id)
-    pending = [u for u, n in job.get("nodes", {}).items() if n.get("status") != "done"]
-    if data is None or not pending:
-        _install_job.update({"state": "failed", "message": "再起動でインストールが中断し、ファイルも残っていませんでした。もう一度アップロードしてください"})
-        _persist_job()
-        return
-    logger.info("インストール %s を再開します（残り %d 台）", job_id, len(pending))
-    _install_job["message"] = f"再起動のあと、残り {len(pending)} 台のインストールを再開しました"
-    bus.publish(f"aivis/install/{job_id}/resume", {
-        "type": "resume", "job_id": job_id, "filename": filename, "pending": pending,
-    })
-    _start_install_task(job_id, filename, data, pending)
+    # 画面に出すのは、途中のジョブがあればそれ、無ければ直近のジョブ（失敗の再試行待ちなど）
+    running = [j for j in pending if j.get("state") == "running"]
+    shown = running[0] if running else next((j for j in jobs if j.get("state") != "queued"), None)
+    if shown is not None:
+        _install_job.clear()
+        _install_job.update(shown)
+    for job in pending:
+        if job.get("state") == "running" and not store.has_data(job["job_id"]):
+            # ファイルが無いと続きができない。その場で失敗にしておく
+            failed = {**job, "state": "failed",
+                      "message": "再起動でインストールが中断し、ファイルも残っていませんでした。もう一度アップロードしてください"}
+            store.save(failed)
+            if _install_job.get("job_id") == job["job_id"]:
+                _install_job.clear()
+                _install_job.update(failed)
+            continue
+        await _queue().put(job["job_id"])
+    if pending:
+        logger.info("インストールのジョブを %d 件、キューに積み直しました", len(pending))
 
 
 @app.post(
     "/models/install/retry",
     summary="失敗した台へのインストールをやり直す",
-    description="直近のインストールで失敗した台だけに、残してあるモデルファイルをもう一度送ります（`retryable` が true のとき）。",
+    description="直近のインストールで失敗した台だけに、残してあるモデルファイルをもう一度送ります（`retryable` が true のとき）。順番待ちがあれば、その後ろに並びます。",
     tags=["モデル管理"],
 )
 async def retry_install():
     _reject_if_cloud("モデルのインストール")
-    if _install_job.get("state") == "running":
-        raise HTTPException(status_code=409, detail="別のインストールが実行中です。完了までお待ちください")
+    if _install_job.get("state") in ("running", "queued"):
+        raise HTTPException(status_code=409, detail="このインストールはまだ実行中です。完了までお待ちください")
     job_id = _install_job.get("job_id")
     if not job_id or not _install_job.get("retryable"):
         raise HTTPException(status_code=404, detail="やり直せるインストールがありません")
-    data = _store().read_data(job_id)
-    if data is None:
+    if not _store().has_data(job_id):
         raise HTTPException(status_code=404, detail="モデルファイルが残っていません。もう一度アップロードしてください")
     nodes = _install_job.get("nodes", {})
     pending = [u for u, n in nodes.items() if n.get("status") != "done" and not n.get("optional")]
-    _install_job.update({"state": "running", "message": f"失敗した {len(pending)} 台をやり直しています...", "retryable": False})
-    _persist_job()
-    bus.publish(f"aivis/install/{job_id}/start", {
-        "type": "start", "job_id": job_id, "filename": _install_job.get("filename"), "retry": True,
+    busy = _is_busy()
+    _install_job.update({
+        "state": "queued", "retry": True, "retryable": False,
+        "message": "順番待ちです（やり直し）" if busy else f"失敗した {len(pending)} 台をやり直しています...",
     })
-    _start_install_task(job_id, _install_job.get("filename", "model.aivmx"), data, pending)
-    return JSONResponse(status_code=202, content={"job_id": job_id, "state": "running", "pending": pending})
+    _persist_job()
+    if not busy:
+        _install_job["state"] = "running"   # すぐ始まる。画面にはその場で実行中を見せる
+    await _queue().put(job_id)
+    return JSONResponse(status_code=202, content={
+        "job_id": job_id, "state": "queued" if busy else "running", "pending": pending,
+    })
 
 
 @app.get(
     "/models/install/status",
     summary="モデルインストールの進行状況",
-    description="直近の `/models/install` の状態（running / done / failed）を返します。",
+    description="""
+処理中（無ければ直近）のインストールの状態（running / done / failed）と、順番待ちの一覧（`queue`）を返します。
+自分が送ったジョブの結果は `GET /models/install/jobs/{job_id}` で確認できます。
+""",
     tags=["モデル管理"],
 )
 async def install_model_status():
-    return dict(_install_job) or {"state": "idle"}
+    return _install_snapshot()
+
+
+@app.get(
+    "/models/install/jobs/{job_id}",
+    summary="指定したインストールジョブの状態",
+    description="`/models/install` が返した `job_id` の状態（queued / running / done / failed）。順番待ちなら `position`（何番目か）も返します。",
+    tags=["モデル管理"],
+)
+async def install_job_status(job_id: str):
+    if _install_job.get("job_id") == job_id:
+        return dict(_install_job)
+    job = _store().load(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="そのインストールは見つかりません（古いものは片づけられています）")
+    if job.get("state") == "queued":
+        job["position"] = next((q["position"] for q in _queue_view() if q["job_id"] == job_id), None)
+    return job
 
 
 @app.get(
@@ -678,6 +832,8 @@ Server-Sent Events でインストールの進捗を流します。イベント�
 
 - 接続直後に、現在の状態（`snapshot`）を1回送ります
 - `start` / `node`（台ごとの started・done・failed）/ `finish` が順に届きます
+- 別のインストールの途中で受け付けたものは、まず `queued`（順番待ち・`position` 付き）が届きます
+- `snapshot` には順番待ちの一覧（`queue`）も入ります
 - 15秒ごとにコメント行（`: ping`）を送り、プロキシに切られないようにします
 """,
     tags=["モデル管理"],
@@ -686,7 +842,7 @@ async def install_events():
     async def stream():
         q = bus.subscribe()
         try:
-            snap = dict(_install_job) or {"state": "idle"}
+            snap = _install_snapshot()
             yield f"event: snapshot\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
             while True:
                 try:

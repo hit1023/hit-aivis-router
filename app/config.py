@@ -39,6 +39,12 @@ class Settings(BaseSettings):
     # 台へのインストールが一時的に失敗したとき（接続できない・タイムアウト・5xx）の再試行回数と、最初の待ち秒数（3倍ずつ延ばす）。
     install_max_attempts: int = 3
     install_retry_base: float = 5.0
+    # インストールの順番待ちに使う RabbitMQ（例: amqp://aivis:パスワード@host.docker.internal:5672/aivis）。
+    # 同じホストの中だけで使う（外に公開しない）。空・繋がらないときはプロセス内のキューで動く。
+    rabbitmq_url: str = ""
+    rabbitmq_queue: str = "aivis.install"
+    # 順番待ちにできる本数（ファイルは1本数百 MB をディスクに置くため上限を設ける）。超えたら 429。
+    install_queue_max: int = 5
 
     # 1台が同時に受け持つ合成の数。0 なら制限しない（従来どおり、来た分がそのまま台へ届く）。
     # 1以上にすると、超えた分はルーターの中で順番待ち（先着順）になり、台が詰まって

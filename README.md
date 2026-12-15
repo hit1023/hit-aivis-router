@@ -481,6 +481,7 @@ MP3（音声は pydub+ffmpeg で変換。デスクトップ版は libsndfile）�
   ├─ 読みチェック（/kana_verify・任意）  LLM（OpenAI互換API または claude -p）に読みを別途作らせ、エンジンの読みと照合。
   │                          モデル名が空なら無効（設定すれば有効。/speak の経路には入らない）。詳細は「LLM読み判定の設定」
   ├─ モデルインストール  ファイルと台ごとの状態を data/install_jobs に保存。再起動後に続きから再開、一時失敗は自動再試行
+  │                          複数のアップロードは RabbitMQ（無ければルーター内）のキューで順番待ちし、1本ずつ処理
   ├─ イベント配信（EventBus）  進捗を Zenoh の pub/sub で流し、/events/install（SSE）でブラウザへ中継
   │                          Zenoh に繋がらなければプロセス内配信に切り替わる（デスクトップ版はプロセス内のみ）
   └─ data/（永続化）  backends.json / speaker_presets.json / text_replacements.json / speech_history.db / install_jobs/
@@ -495,6 +496,7 @@ MP3（音声は pydub+ffmpeg で変換。デスクトップ版は libsndfile）�
 - `SpeechHistory` — 発話履歴のSQLite非同期書き込み・ページネーション検索
 - `EventBus` — 進捗イベントの配信（Zenoh の pub/sub と、`aivis/install/status` への問い合わせ）
 - `InstallJobStore` — モデルインストールのジョブ（ファイルと台ごとの状態）の保存と、再起動後の再開
+- `InstallQueue` — インストールの順番待ち（RabbitMQ。繋がらなければプロセス内キュー）。1本ずつ取り出して処理する
 - `audio` — WAV → MP3 の変換（サーバー版は pydub+ffmpeg、デスクトップ版は libsndfile）
 
 ### Zenoh と キュー は何をしているか
@@ -506,7 +508,7 @@ MP3（音声は pydub+ffmpeg で変換。デスクトップ版は libsndfile）�
 | 役目 | 出来事を**知らせる**（掲示板・駅の放送） | 仕事を**順番にさばく**（窓口の整理券） |
 | 届け先 | 見ている人みんな（1対多） | 1つの仕事は1回だけ処理される |
 | 見ていないとき | 取りこぼす（後からは見られない） | 待つ。順番が来たら処理される |
-| このシステムで | モデル導入の進捗を画面へ流す | 台に同時に届く合成の数を絞る（`/speak`） |
+| このシステムで | モデル導入の進捗を画面へ流す | 台に同時に届く合成の数を絞る（`/speak`）／モデル導入の順番待ち（RabbitMQ） |
 
 **Zenoh（進捗のお知らせ）**
 - ルーターが `aivis/install/<ジョブ>/start|node|resume|finish` に進捗を publish し、別の購読側が受けて SSE（`/events/install`）でブラウザへ中継します。
@@ -604,9 +606,31 @@ MP3（音声は pydub+ffmpeg で変換。デスクトップ版は libsndfile）�
 方式に `claude_cli` を選ぶと、コンテナ内の `claude -p` で判定します（イメージに Claude Code を同梱）。トークン欄には `claude setup-token` の OAuth トークンを入れます（従量課金のAPIキーではなくサブスク枠を消費）。節約策: haiku・ツール/MCP/スキル/設定読込をすべて無効化・最小システムプロンプト・単語ごとの結果を `/data/kana_llm_cache.json` にキャッシュ（同じ単語は再問い合わせしない）・複数単語を1回の呼び出しに集約。
 
 
-## モデルインストール（途中再開・自動再試行・進捗配信）
+## モデルインストール（順番待ち・途中再開・自動再試行・進捗配信）
 
 `POST /models/install` は即座に `202` を返し、インストールは裏で全台へ並列に進みます。
+
+### 続けて何本でも預けられる（順番待ち・RabbitMQ）
+
+- 別のインストールの途中でもアップロードを受け付けます。応答は `state: queued` と `position`（何番目か）で、前のものが終わり次第**1本ずつ**進みます（以前は終わるまで `409` で断っていました）。
+- 順番待ちは `INSTALL_QUEUE_MAX`（既定5本）まで。超えたら `429`。待っている間もファイルは `data/install_jobs/` に置くので、1本数百 MB × 本数ぶんのディスクを使います。
+- 自分が送ったジョブの状態は `GET /models/install/jobs/{job_id}`、順番待ちの一覧は `GET /models/install/status` の `queue`。
+- 順番待ちの仕組みは **RabbitMQ**（`RABBITMQ_URL`）。耐久キュー `aivis.install`（`RABBITMQ_QUEUE`）にジョブ ID だけを積み、ルーターが1本ずつ取り出して、全台に入れ終わってから受領確認(ack)します。途中でルーターが落ちても、メッセージは RabbitMQ に残って続きから処理されます。
+- `RABBITMQ_URL` が空・繋がらないときは、ルーター内のキューで同じように順番待ちします（機能は落ちません）。どちらでも「何をどこまでやったか」はディスクのジョブが正で、起動時に途中・順番待ちのジョブを積み直します。同じジョブの合図が2回届いても二重には動きません。
+- RabbitMQ は**ルーターと同じホストの中だけ**で使います（インターネットに公開しません。ブラウザは今までどおりルーターの API とだけ話します）。設定例:
+
+```bash
+# RabbitMQ 側（例: 同じホストの rabbitmq コンテナ。5672 はホスト内からだけ届くように公開する）
+docker exec <rabbitmqコンテナ> rabbitmqctl add_vhost aivis
+docker exec <rabbitmqコンテナ> rabbitmqctl add_user aivis '<パスワード>'
+docker exec <rabbitmqコンテナ> rabbitmqctl set_permissions -p aivis aivis '^aivis\..*' '^aivis\..*' '^aivis\..*'
+
+# ルーター側の .env（docker-compose.yml で host.docker.internal をホストに向けてある）
+RABBITMQ_URL=amqp://aivis:<パスワード>@host.docker.internal:5672/aivis
+```
+- 他のアプリと同じ RabbitMQ を共用して構いません。vhost（上の例の `aivis`）を分けておけば、キューが混ざりません。
+- RabbitMQ 4.3 以降のクラシックキューは受領確認(ack)の時間切れを適用しないので、長いインストールでも途中で配り直されません。古い版などで配り直されたときも、処理中のジョブは二重に動かさず、そのまま最後まで進めます。
+
 
 ### 途中で止まっても続きから再開する
 
@@ -621,7 +645,7 @@ MP3（音声は pydub+ffmpeg で変換。デスクトップ版は libsndfile）�
 
 進捗は Zenoh の pub/sub で流れ、`GET /events/install`（SSE）でブラウザへ中継されます。
 
-- key expression: `aivis/install/<job>/start` / `node`（台ごとの `started`・`retry`・`done`・`failed`、試行回数 `attempt`、エラー `error`）/ `resume`（再起動後の再開。残りの台 `pending` 付き）/ `finish`
+- key expression: `aivis/install/<job>/queued`（順番待ちに入った。`position` 付き）/ `start` / `node`（台ごとの `started`・`retry`・`done`・`failed`、試行回数 `attempt`、エラー `error`）/ `resume`（再起動後の再開。残りの台 `pending` 付き）/ `finish`
 - `aivis/install/status` への**問い合わせ**（queryable）に、いまのジョブの状態（JSON）を返します。購読していなくても、1回の問い合わせで現状が分かります
 - `docker-compose.yml` の `zenoh` サービス（eclipse/zenoh）に、ルーターが client として接続します（`ZENOH_ENDPOINT`、既定 `tcp/zenoh:7447`）
 - `ZENOH_ENDPOINT` を空にするか Zenoh に繋がらないときは、プロセス内の配信にフォールバックします（機能は落ちません。問い合わせの口は使えなくなります）

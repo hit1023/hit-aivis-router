@@ -5,3 +5,4 @@ pydub==0.25.1
 pydantic-settings==2.5.2
 python-multipart==0.0.12
 eclipse-zenoh==1.10.2
+aio-pika==10.2.6

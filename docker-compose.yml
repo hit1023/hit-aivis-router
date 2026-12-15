@@ -11,6 +11,11 @@ services:
     build: .
     environment:
       ZENOH_ENDPOINT: ${ZENOH_ENDPOINT:-tcp/zenoh:7447}
+      # インストールの順番待ちに使う RabbitMQ（.env で設定。空ならルーター内のキュー）
+      RABBITMQ_URL: ${RABBITMQ_URL:-}
+    # 同じホストで動いている RabbitMQ へ host.docker.internal で届くようにする（外には公開しない）
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       - zenoh
     ports:

@@ -69,6 +69,12 @@ def _fake_engines(monkeypatch):
     monkeypatch.setattr(BackendPool, "probe", staticmethod(fake_probe))
     monkeypatch.setattr(bp.Backend, "refresh", fake_refresh)
     monkeypatch.setattr(bp.Backend, "close", fake_close)
+    # インストール後のモデル一覧の取り直しも台への通信なので偽物にする
+    # （LAN の外では 192.168.0.x に届かず、接続待ちでテストが終わらなくなる）
+    from app.model_manager import ModelManager
+    async def fake_manager_refresh(self):
+        return None
+    monkeypatch.setattr(ModelManager, "refresh", fake_manager_refresh)
     monkeypatch.setattr(settings, "tts_provider", "local")
 
 

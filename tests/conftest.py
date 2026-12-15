@@ -34,3 +34,20 @@ def _patched_static_init(self, *, directory=None, **kwargs):
 
 
 starlette.staticfiles.StaticFiles.__init__ = _patched_static_init  # type: ignore[method-assign]
+
+
+import pytest_asyncio  # noqa: E402
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _stop_install_queue_worker():
+    """インストールの順番待ち（プロセス内キュー）のワーカーを、テストごとに止める。
+
+    テストはイベントループを毎回作り直すので、残ったワーカーが閉じたループに残らないようにする。
+    """
+    yield
+    from app import main as m
+    if m._install_queue is not None:
+        await m._install_queue.close()
+        m._install_queue = None
+    m._install_running.clear()

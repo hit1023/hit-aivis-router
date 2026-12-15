@@ -1,7 +1,8 @@
 """モデルインストールのジョブを /data に残し、ルーターの再起動後に続きから再開できるようにする。
 
 置き場所: <root>/<job_id>/job.json（状態）と model.aivmx（受け取ったファイル）。
-ジョブは常に1つだけ残す（新しいインストールを始めたら古いものは消す）。
+ジョブの状態: queued（順番待ち）→ running（台へ送信中）→ done / failed。
+順番待ち・実行中のジョブはいくつでも残す。新しいジョブを作るとき、終わったジョブは消す。
 全ての台が済んだら、ファイル（数百MB）はすぐ消す。失敗した台があるときだけ、再試行のために残す。
 """
 import json
@@ -18,6 +19,8 @@ MODEL_FILE = "model.aivmx"
 JOB_FILE = "job.json"
 # 失敗したまま残っているファイルを、この秒数を過ぎたら起動時に片づける
 KEEP_SECONDS = 24 * 3600
+# まだ終わっていない状態（消さずに残し、起動時に続きを処理する）
+UNFINISHED = ("queued", "running")
 
 
 class InstallJobStore:
@@ -33,10 +36,16 @@ class InstallJobStore:
         os.replace(tmp, path)
 
     def create(self, job: dict, data: bytes) -> None:
-        """新しいジョブを保存する。古いジョブは消す。"""
+        """新しいジョブを保存する。終わった古いジョブは消す（順番待ち・実行中のものは残す）。"""
         self.root.mkdir(parents=True, exist_ok=True)
         for old in self.root.iterdir():
-            if old.is_dir() and old.name != job["job_id"]:
+            if not old.is_dir() or old.name == job["job_id"]:
+                continue
+            try:
+                state = json.loads((old / JOB_FILE).read_text("utf-8")).get("state")
+            except (OSError, ValueError):
+                state = None
+            if state not in UNFINISHED:
                 shutil.rmtree(old, ignore_errors=True)
         d = self._dir(job["job_id"])
         d.mkdir(parents=True, exist_ok=True)
@@ -48,6 +57,22 @@ class InstallJobStore:
         if not d.is_dir():
             return  # 保存に失敗していたジョブ（ディスク不調など）は、メモリ上だけで動かす
         self._write_atomic(d / JOB_FILE, json.dumps(job, ensure_ascii=False).encode("utf-8"))
+
+    def load(self, job_id: str) -> Optional[dict]:
+        try:
+            return json.loads((self._dir(job_id) / JOB_FILE).read_text("utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def unfinished(self) -> list[dict]:
+        """まだ終わっていないジョブ。実行中（再開する分）を先に、あとは受け付けた順。"""
+        jobs = [j for j in self.load_all() if j.get("state") in UNFINISHED]
+        jobs.sort(key=lambda j: (j.get("state") != "running", j.get("created", 0)))
+        return jobs
+
+    def queued(self) -> list[dict]:
+        """順番待ちのジョブ（受け付けた順）。"""
+        return [j for j in self.unfinished() if j.get("state") == "queued"]
 
     def read_data(self, job_id: str) -> Optional[bytes]:
         p = self._dir(job_id) / MODEL_FILE
@@ -82,5 +107,5 @@ class InstallJobStore:
         """古い失敗ジョブのファイルを片づける。"""
         now = time.time()
         for j in self.load_all():
-            if j.get("state") != "running" and now - j.get("created", now) > KEEP_SECONDS:
+            if j.get("state") not in UNFINISHED and now - j.get("created", now) > KEEP_SECONDS:
                 shutil.rmtree(self._dir(j["job_id"]), ignore_errors=True)

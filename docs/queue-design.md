@@ -42,6 +42,18 @@
 `POST /speak_jobs` → `job_id` → `GET /speak_jobs/{id}`。`/speak` とは別口にして既存の呼び出し側は触らない。
 Redis が増える運用コストがあるので、必要が出るまで入れない。学習用の実験は `hit-aivis-queue-lab`。
 
+### モデルインストールの順番待ち（実装済み）: RabbitMQ
+
+`/speak` とは別の話。モデルの導入（`POST /models/install`）は数百 MB を全台へ送るので数分かかり、
+以前は終わるまで次のアップロードを `409` で断っていた。これを「受け付けて順番待ち」にした。
+
+- ジョブ（ファイルと状態）は従来どおり `data/install_jobs` に置き、キューにはジョブ ID だけを積む。
+- キューは RabbitMQ（`RABBITMQ_URL`、耐久キュー・永続メッセージ・`prefetch=1`・処理後に ack）。
+  無い・繋がらないときはプロセス内の `asyncio.Queue`。どちらでも起動時にディスクから積み直す。
+- 取り出し側は「終わったジョブ・処理中のジョブ」の合図を読み飛ばすので、再配達や積み直しで二重に動かない。
+- RabbitMQ は同じホスト（h-1）の中だけ。学習（sbv2-trainer）の RabbitMQ を vhost `aivis` を分けて共用する。
+- 実装は `app/install_queue.py`、取り出し後の処理は `app/main.py` の `_process_install_job`。
+
 ### zenoh との関係
 
 zenoh の pub/sub は「進捗を知らせる」用途で、仕事の取り合い（キュー）には使わない。
