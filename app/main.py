@@ -538,6 +538,7 @@ def _queue_view() -> list[dict]:
 def _install_snapshot() -> dict:
     snap = dict(_install_job) or {"state": "idle"}
     snap["queue"] = _queue_view()
+    snap["queue_backend"] = _queue().kind   # rabbitmq / local（画面に「どちらで順番待ちしているか」を出す）
     return snap
 
 
@@ -821,6 +822,48 @@ async def install_job_status(job_id: str):
     if job.get("state") == "queued":
         job["position"] = next((q["position"] for q in _queue_view() if q["job_id"] == job_id), None)
     return job
+
+
+@app.delete(
+    "/models/install/jobs/{job_id}",
+    summary="順番待ちのインストールを取り消す",
+    description="""
+順番待ち（`queued`）のジョブを取り消します。受け取ったファイルはすぐ消します。
+
+- 実行中（`running`）のものは取り消せません（`409`）。台へ送っている途中で止めると、台の状態が中途半端になるため
+- RabbitMQ に残っている合図は、順番が来たときに読み飛ばされます
+- 失敗した台のやり直し（`/models/install/retry`）を待っているものを取り消すと、やり直す前の状態に戻ります
+""",
+    tags=["モデル管理"],
+)
+async def cancel_install_job(job_id: str):
+    _reject_if_cloud("モデルのインストール")
+    if job_id in _install_running:
+        raise HTTPException(status_code=409, detail="実行中のインストールは取り消せません")
+    store = _store()
+    job = store.load(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="そのインストールは見つかりません（古いものは片づけられています）")
+    if job.get("state") != "queued":
+        raise HTTPException(status_code=409, detail="順番待ちのインストールだけ取り消せます")
+    filename = job.get("filename")
+    if job.get("retry"):
+        # やり直しの順番待ちを取り消す: やり直す前（一部の台が失敗した状態）に戻す。ファイルは残す
+        ok = any(n.get("status") == "done" for n in job.get("nodes", {}).values())
+        job.update({"state": "done" if ok else "failed", "retry": False, "retryable": True,
+                    "message": "やり直しを取り消しました（/models/install/retry でもう一度やり直せます）"})
+        store.save(job)
+    else:
+        job.update({"state": "cancelled", "message": "取り消しました"})
+        store.save(job)
+        store.discard_data(job_id)   # 数百 MB のファイルは残さない
+    if _install_job.get("job_id") == job_id:
+        _install_job.clear()
+        _install_job.update(job)
+    bus.publish(f"aivis/install/{job_id}/cancelled", {
+        "type": "cancelled", "job_id": job_id, "filename": filename, "state": job["state"],
+    })
+    return {"job_id": job_id, "state": job["state"], "message": job["message"]}
 
 
 @app.get(

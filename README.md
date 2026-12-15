@@ -615,6 +615,7 @@ MP3（音声は pydub+ffmpeg で変換。デスクトップ版は libsndfile）�
 - 別のインストールの途中でもアップロードを受け付けます。応答は `state: queued` と `position`（何番目か）で、前のものが終わり次第**1本ずつ**進みます（以前は終わるまで `409` で断っていました）。
 - 順番待ちは `INSTALL_QUEUE_MAX`（既定5本）まで。超えたら `429`。待っている間もファイルは `data/install_jobs/` に置くので、1本数百 MB × 本数ぶんのディスクを使います。
 - 自分が送ったジョブの状態は `GET /models/install/jobs/{job_id}`、順番待ちの一覧は `GET /models/install/status` の `queue`。
+- 順番待ちのものは `DELETE /models/install/jobs/{job_id}` で取り消せます（ファイルはすぐ消します。実行中のものは取り消せません＝`409`）。Web UI の「インストールの順番待ち」欄からも取り消せます。
 - 順番待ちの仕組みは **RabbitMQ**（`RABBITMQ_URL`）。耐久キュー `aivis.install`（`RABBITMQ_QUEUE`）にジョブ ID だけを積み、ルーターが1本ずつ取り出して、全台に入れ終わってから受領確認(ack)します。途中でルーターが落ちても、メッセージは RabbitMQ に残って続きから処理されます。
 - `RABBITMQ_URL` が空・繋がらないときは、ルーター内のキューで同じように順番待ちします（機能は落ちません）。どちらでも「何をどこまでやったか」はディスクのジョブが正で、起動時に途中・順番待ちのジョブを積み直します。同じジョブの合図が2回届いても二重には動きません。
 - RabbitMQ は**ルーターと同じホストの中だけ**で使います（インターネットに公開しません。ブラウザは今までどおりルーターの API とだけ話します）。設定例:
@@ -645,7 +646,7 @@ RABBITMQ_URL=amqp://aivis:<パスワード>@host.docker.internal:5672/aivis
 
 進捗は Zenoh の pub/sub で流れ、`GET /events/install`（SSE）でブラウザへ中継されます。
 
-- key expression: `aivis/install/<job>/queued`（順番待ちに入った。`position` 付き）/ `start` / `node`（台ごとの `started`・`retry`・`done`・`failed`、試行回数 `attempt`、エラー `error`）/ `resume`（再起動後の再開。残りの台 `pending` 付き）/ `finish`
+- key expression: `aivis/install/<job>/queued`（順番待ちに入った。`position` 付き）/ `cancelled`（順番待ちを取り消した）/ `start` / `node`（台ごとの `started`・`retry`・`done`・`failed`、試行回数 `attempt`、エラー `error`）/ `resume`（再起動後の再開。残りの台 `pending` 付き）/ `finish`
 - `aivis/install/status` への**問い合わせ**（queryable）に、いまのジョブの状態（JSON）を返します。購読していなくても、1回の問い合わせで現状が分かります
 - `docker-compose.yml` の `zenoh` サービス（eclipse/zenoh）に、ルーターが client として接続します（`ZENOH_ENDPOINT`、既定 `tcp/zenoh:7447`）
 - `ZENOH_ENDPOINT` を空にするか Zenoh に繋がらないときは、プロセス内の配信にフォールバックします（機能は落ちません。問い合わせの口は使えなくなります）

@@ -239,3 +239,70 @@ async def test_rabbit_message_passes_job_id_and_acks():
     bad = _FakeMessage(b"not json")
     await rq._on_message(bad)          # 読めないものは捨てる（ハンドラは呼ばない・例外にしない）
     assert handled == ["j1234567"] and bad.processed == ("ack", None)
+
+
+# --- 取り消し ---------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_cancel_queued_job_skips_it_and_removes_file(env, monkeypatch):
+    from app.events import bus
+    fake, log, opened = _gate()
+    monkeypatch.setattr(AivisClient, "install_model", fake)
+    q = bus.subscribe()
+    try:
+        r1 = await env.post("/models/install", files={"file": ("one.aivmx", b"1")})
+        r2 = await env.post("/models/install", files={"file": ("two.aivmx", b"2")})
+        r3 = await env.post("/models/install", files={"file": ("three.aivmx", b"3")})
+        j1, j2, j3 = (r.json()["job_id"] for r in (r1, r2, r3))
+        c = await env.delete(f"/models/install/jobs/{j2}")
+        assert c.status_code == 200 and c.json()["state"] == "cancelled"
+        assert not env.m._store().has_data(j2)
+        st = (await env.get("/models/install/status")).json()
+        assert [x["job_id"] for x in st["queue"]] == [j3] and st["queue"][0]["position"] == 1
+        assert st["queue_backend"] == "local"
+        opened.set()
+        await _wait(env, j3)
+        got = []
+        while not q.empty():
+            got.append(q.get_nowait())
+    finally:
+        bus.unsubscribe(q)
+    assert "two.aivmx" not in [f for _, f, _ in log]          # 取り消したものは台へ送らない
+    assert (await env.get(f"/models/install/jobs/{j2}")).json()["state"] == "cancelled"
+    assert [e["job_id"] for e in got if e["type"] == "cancelled"] == [j2]
+    assert [e["job_id"] for e in got if e["type"] == "start"] == [j1, j3]
+
+
+@pytest.mark.asyncio
+async def test_cannot_cancel_running_or_finished_or_unknown(env, monkeypatch):
+    fake, _, opened = _gate()
+    monkeypatch.setattr(AivisClient, "install_model", fake)
+    j1 = (await env.post("/models/install", files={"file": ("one.aivmx", b"1")})).json()["job_id"]
+    for _ in range(50):          # 取り出されて実行中になるまで待つ
+        if j1 in env.m._install_running:
+            break
+        await asyncio.sleep(0.01)
+    assert (await env.delete(f"/models/install/jobs/{j1}")).status_code == 409
+    opened.set()
+    await _wait(env, j1)
+    assert (await env.delete(f"/models/install/jobs/{j1}")).status_code == 409   # 終わったもの
+    assert (await env.delete("/models/install/jobs/nope0000")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_cancel_queued_retry_restores_retryable_state(env):
+    m = env.m
+    # 一部の台が失敗したジョブの「やり直し」が順番待ちになっている状態
+    job = {"job_id": "rt000000", "state": "queued", "retry": True, "retryable": False, "filename": "a.aivmx",
+           "created": 1.0, "nodes": {A: {"status": "done", "attempts": 1, "error": None},
+                                     B: {"status": "failed", "attempts": 1, "error": "refused"}}}
+    m._store().create(job, b"a")
+    m._install_job.clear()
+    m._install_job.update(job)
+    c = await env.delete("/models/install/jobs/rt000000")
+    assert c.status_code == 200 and c.json()["state"] == "done"
+    after = m._store().load("rt000000")
+    assert after["retryable"] is True and not after.get("retry") and m._store().has_data("rt000000")
+    assert m._install_job["state"] == "done"
+    # 取り消したあと、もう一度やり直しを頼める
+    assert (await env.post("/models/install/retry")).status_code == 202
